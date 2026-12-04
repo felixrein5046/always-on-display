@@ -5,6 +5,15 @@
     android:layout_height="match_parent"
     android:background="#000000">
 
+    <!-- Eigenes Hintergrundbild (abgedunkelt) -->
+    <ImageView
+        android:id="@+id/background"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:importantForAccessibility="no"
+        android:scaleType="centerCrop"
+        android:visibility="gone" />
+
     <LinearLayout
         android:id="@+id/content"
         android:layout_width="320dp"
@@ -14,14 +23,24 @@
         android:gravity="center_horizontal"
         android:orientation="vertical">
 
+        <!-- Uhr: digital (TextClock) oder analog -->
         <TextClock
+            android:id="@+id/clock"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:fontFamily="sans-serif-thin"
             android:format12Hour="h:mm"
             android:format24Hour="HH:mm"
+            android:gravity="center"
+            android:includeFontPadding="false"
             android:textColor="#E6E6E6"
             android:textSize="84sp" />
+
+        <de.dennis.aod.AnalogClockView
+            android:id="@+id/analogClock"
+            android:layout_width="200dp"
+            android:layout_height="200dp"
+            android:visibility="gone" />
 
         <TextClock
             android:layout_width="wrap_content"

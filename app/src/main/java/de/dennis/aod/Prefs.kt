@@ -52,6 +52,38 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("w_media", true)
         set(v) = sp.edit().putBoolean("w_media", v).apply()
 
+    // --- Uhr-Design ---
+    /** 0 = digital, 1 = große Ziffern (Stunden über Minuten), 2 = analog */
+    var clockStyle: Int
+        get() = sp.getInt("clock_style", 0)
+        set(v) = sp.edit().putInt("clock_style", v).apply()
+
+    /** Index in [ClockDesign.FONTS] */
+    var clockFont: Int
+        get() = sp.getInt("clock_font", 0)
+        set(v) = sp.edit().putInt("clock_font", v).apply()
+
+    /** Index in [ClockDesign.COLORS] */
+    var clockColor: Int
+        get() = sp.getInt("clock_color", 0)
+        set(v) = sp.edit().putInt("clock_color", v).apply()
+
+    // --- Hintergrundbild ---
+    /** Sichtbarkeit des Hintergrundbilds in % (0..100). */
+    var bgBrightness: Int
+        get() = sp.getInt("bg_brightness", 35)
+        set(v) = sp.edit().putInt("bg_brightness", v).apply()
+
+    // --- Akku sparen im Dunkeln ---
+    var dimInDark: Boolean
+        get() = sp.getBoolean("dim_dark", true)
+        set(v) = sp.edit().putBoolean("dim_dark", v).apply()
+
+    /** Im Dunkeln nach X Minuten ganz ausschalten (0 = nie). */
+    var darkOffMinutes: Int
+        get() = sp.getInt("dark_off", 10)
+        set(v) = sp.edit().putInt("dark_off", v).apply()
+
     /** ID eines eingebundenen Android-Widgets, -1 = keins. */
     var hostedWidgetId: Int
         get() = sp.getInt("w_host_id", -1)

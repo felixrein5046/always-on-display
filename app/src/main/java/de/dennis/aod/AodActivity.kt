@@ -13,12 +13,18 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -26,6 +32,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.CalendarContract
 import android.text.format.DateFormat
+import android.util.SizeF
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.View
@@ -37,6 +44,7 @@ import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.TextClock
 import android.widget.TextView
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -87,6 +95,11 @@ class AodActivity : Activity() {
         }
     }
 
+    /** Wecker wurde gestellt/geändert -> Anzeige sofort anpassen. */
+    private val alarmReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = refreshAlarm()
+    }
+
     /** Jede Minute: Inhalt leicht verschieben (gegen Einbrennen) und Widgets aktualisieren. */
     private val minuteTask = object : Runnable {
         override fun run() {
@@ -103,6 +116,33 @@ class AodActivity : Activity() {
         }
     }
 
+    // ---------------- Akku sparen im Dunkeln ----------------
+    private var sensorManager: SensorManager? = null
+    private var isDark = false
+    private var pendingDark = false
+    private val applyDarkTask = Runnable { setDark(pendingDark) }
+
+    /** Im Dunkeln lange genug -> Bildschirm darf über die normale Display-Zeitabschaltung ausgehen. */
+    private val darkOffTask = Runnable {
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        content.animate().alpha(0f).setDuration(2000).start()
+    }
+
+    private val lightListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            val lux = event.values[0]
+            // Hysterese, damit es nicht ständig hin- und herspringt
+            val dark = if (isDark) lux < DARK_LUX_OFF else lux < DARK_LUX_ON
+            if (dark != pendingDark) {
+                pendingDark = dark
+                handler.removeCallbacks(applyDarkTask)
+                handler.postDelayed(applyDarkTask, 4000)
+            }
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
+
     private val timeoutTask = Runnable {
         AodService.suppressUntilUnlock = true
         finish()
@@ -117,7 +157,6 @@ class AodActivity : Activity() {
         setTurnScreenOn(true)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.attributes = window.attributes.apply {
-            screenBrightness = prefs.brightness.coerceIn(1, 100) / 100f
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
 
@@ -133,6 +172,9 @@ class AodActivity : Activity() {
         mediaPlay = findViewById(R.id.mediaPlay)
         hostedWidget = findViewById(R.id.hostedWidget)
         hideSystemBars()
+        applyBrightness()
+        applyClockDesign()
+        applyBackground()
 
         findViewById<TextView>(R.id.hint).setText(
             if (prefs.singleTapToExit) R.string.tap_hint else R.string.double_tap_hint
@@ -164,29 +206,54 @@ class AodActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        // Beim Zurückkehren sofort alles auffrischen.
+        refreshIcons()
+        refreshAlarm()
+        refreshCalendar()
+        pickMediaSession(activeSessions())
+    }
+
+    override fun onPause() {
+        super.onPause()
+        lastVisibleAt = SystemClock.elapsedRealtime()
+    }
+
+    /*
+     * Alles Live-Aktualisierende läuft von onStart bis onStop (solange die Anzeige sichtbar ist),
+     * nicht nur onResume/onPause: Über dem Sperrbildschirm ist die Anzeige oft sichtbar,
+     * aber nicht „resumed“ – dann blieben Musik, Wecker und Termin sonst leer.
+     */
+    override fun onStart() {
+        super.onStart()
         registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        NotificationWatcher.listener = { runOnUiThread { refreshIcons() } }
+        registerReceiver(alarmReceiver, IntentFilter(AlarmManager.ACTION_NEXT_ALARM_CLOCK_CHANGED))
+        NotificationWatcher.listener = {
+            runOnUiThread {
+                refreshIcons()
+                // Benachrichtigungs-Dienst ist (wieder) verbunden -> Musik neu suchen
+                if (mediaController == null) startMedia()
+            }
+        }
         refreshIcons()
         startMedia()
         runCatching { widgetHost?.startListening() }
         handler.post(minuteTask)
         if (prefs.timeoutMinutes > 0) handler.postDelayed(timeoutTask, prefs.timeoutMinutes * 60_000L)
         proximityLock?.takeIf { !it.isHeld }?.acquire(12 * 60 * 60 * 1000L)
-    }
-
-    override fun onPause() {
-        super.onPause()
-        lastVisibleAt = SystemClock.elapsedRealtime()
-        runCatching { unregisterReceiver(batteryReceiver) }
-        NotificationWatcher.listener = null
-        stopMedia()
-        runCatching { widgetHost?.stopListening() }
-        handler.removeCallbacksAndMessages(null)
-        proximityLock?.takeIf { it.isHeld }?.release()
+        startLightSensor()
     }
 
     override fun onStop() {
         super.onStop()
+        lastVisibleAt = SystemClock.elapsedRealtime()
+        runCatching { unregisterReceiver(batteryReceiver) }
+        runCatching { unregisterReceiver(alarmReceiver) }
+        NotificationWatcher.listener = null
+        stopMedia()
+        runCatching { widgetHost?.stopListening() }
+        handler.removeCallbacksAndMessages(null)
+        sensorManager?.unregisterListener(lightListener)
+        proximityLock?.takeIf { it.isHeld }?.release()
         // Sobald etwas anderes im Vordergrund ist (Entsperren, Anruf …) AOD schließen.
         if (!isFinishing) finish()
     }
@@ -251,8 +318,8 @@ class AodActivity : Activity() {
         }
         val now = System.currentTimeMillis()
         val builder = CalendarContract.Instances.CONTENT_URI.buildUpon()
-        ContentUris.appendId(builder, now)
-        ContentUris.appendId(builder, now + 24 * 60 * 60 * 1000L)
+        ContentUris.appendId(builder, now - 24 * 60 * 60 * 1000L) // ganztägige Termine von heute mitnehmen
+        ContentUris.appendId(builder, now + 48 * 60 * 60 * 1000L)
         val projection = arrayOf(
             CalendarContract.Instances.TITLE,
             CalendarContract.Instances.BEGIN,
@@ -262,7 +329,8 @@ class AodActivity : Activity() {
         val timeFmt = SimpleDateFormat(
             if (DateFormat.is24HourFormat(this)) "HH:mm" else "h:mm a", Locale.getDefault()
         )
-        var text: String? = null
+        var timed: String? = null
+        var allDayText: String? = null
         runCatching {
             contentResolver.query(
                 builder.build(), projection, null, null, "${CalendarContract.Instances.BEGIN} ASC"
@@ -274,13 +342,38 @@ class AodActivity : Activity() {
                     val end = c.getLong(2)
                     val allDay = c.getInt(3) == 1
                     if (end <= now) continue
-                    text = if (allDay) "📅  $title" else "📅  ${timeFmt.format(Date(begin))}  $title"
-                    break
+                    if (allDay) {
+                        // Ganztägige Termine sind in UTC gespeichert.
+                        val day = dayLabel(begin, utc = true)
+                        if (allDayText == null && day != null) allDayText = "📅  $day: $title"
+                    } else if (timed == null) {
+                        val day = if (begin <= now) getString(R.string.cal_now) else dayLabel(begin, utc = false)
+                        if (day != null) timed = "📅  $day ${timeFmt.format(Date(begin))}  $title"
+                    }
+                    if (timed != null) break
                 }
             }
         }
+        // Uhrzeit-Termine haben Vorrang, sonst ganztägige.
+        val text = timed ?: allDayText
         calendar.text = text ?: ""
         calendar.visibility = if (text != null) View.VISIBLE else View.GONE
+    }
+
+    /** "Heute" / "Morgen" für einen Zeitpunkt, null wenn weiter weg. */
+    private fun dayLabel(time: Long, utc: Boolean): String? {
+        val cal = java.util.Calendar.getInstance(
+            if (utc) java.util.TimeZone.getTimeZone("UTC") else java.util.TimeZone.getDefault()
+        ).apply { timeInMillis = time }
+        val today = java.util.Calendar.getInstance()
+        val sameDay = { a: java.util.Calendar, b: java.util.Calendar ->
+            a.get(java.util.Calendar.YEAR) == b.get(java.util.Calendar.YEAR) &&
+                a.get(java.util.Calendar.DAY_OF_YEAR) == b.get(java.util.Calendar.DAY_OF_YEAR)
+        }
+        if (sameDay(cal, today)) return getString(R.string.cal_today)
+        today.add(java.util.Calendar.DAY_OF_YEAR, 1)
+        if (sameDay(cal, today)) return getString(R.string.cal_tomorrow)
+        return null
     }
 
     // ---------------- Widget: Musik ----------------
@@ -343,12 +436,16 @@ class AodActivity : Activity() {
         val c = mediaController
         val md = c?.metadata
         val title = md?.getString(MediaMetadata.METADATA_KEY_TITLE)
+            ?: md?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
+            ?: md?.description?.title?.toString()
         if (!prefs.showMedia || c == null || md == null || title.isNullOrBlank()) {
             media.visibility = View.GONE
             return
         }
         mediaTitle.text = title
-        mediaArtist.text = md.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: ""
+        mediaArtist.text = md.getString(MediaMetadata.METADATA_KEY_ARTIST)
+            ?: md.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
+            ?: md.description?.subtitle?.toString() ?: ""
         val playing = c.playbackState?.state == PlaybackState.STATE_PLAYING
         mediaPlay.setImageResource(
             if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
@@ -368,13 +465,112 @@ class AodActivity : Activity() {
         }
         val host = WidgetHost.host(this)
         widgetHost = host
-        val view = host.createView(this, id, info)
-        val minHeight = (120 * resources.displayMetrics.density).toInt()
-        view.layoutParams = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, maxOf(info.minHeight, minHeight)
-        )
+        val view = runCatching { host.createView(this, id, info) }.getOrNull()
+        if (view == null) {
+            hostedWidget.visibility = View.GONE
+            return
+        }
+        val density = resources.displayMetrics.density
+        val widthPx = (320 * density).toInt()
+        val heightPx = maxOf(info.minHeight, (150 * density).toInt())
+        view.layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, heightPx)
         hostedWidget.addView(view)
         hostedWidget.visibility = View.VISIBLE
+
+        // Dem Widget mitteilen, wie groß es ist. Ohne diese Angabe bleiben viele moderne
+        // Widgets (Android 12+) leer oder zeigen „Widget kann nicht geladen werden“.
+        val wDp = widthPx / density
+        val hDp = heightPx / density
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 31) {
+                view.updateAppWidgetSize(Bundle(), listOf(SizeF(wDp, hDp)))
+            } else {
+                @Suppress("DEPRECATION")
+                view.updateAppWidgetSize(null, wDp.toInt(), hDp.toInt(), wDp.toInt(), hDp.toInt())
+            }
+        }
+    }
+
+    // ---------------- Uhr-Design ----------------
+
+    private fun applyClockDesign() {
+        val clock = findViewById<TextClock>(R.id.clock)
+        val analog = findViewById<AnalogClockView>(R.id.analogClock)
+        val color = ClockDesign.color(prefs.clockColor)
+        when (prefs.clockStyle) {
+            2 -> { // analog
+                clock.visibility = View.GONE
+                analog.visibility = View.VISIBLE
+                analog.color = color
+            }
+            else -> {
+                analog.visibility = View.GONE
+                clock.visibility = View.VISIBLE
+                clock.setTextColor(color)
+                clock.typeface = ClockDesign.typeface(prefs.clockFont)
+                if (prefs.clockStyle == 1) {
+                    // Große Ziffern: Stunden über Minuten
+                    clock.format24Hour = "HH\nmm"
+                    clock.format12Hour = "hh\nmm"
+                    clock.textSize = 120f
+                    clock.setLineSpacing(0f, 0.85f)
+                } else {
+                    clock.format24Hour = "HH:mm"
+                    clock.format12Hour = "h:mm"
+                    clock.textSize = 84f
+                }
+            }
+        }
+    }
+
+    // ---------------- Hintergrundbild ----------------
+
+    private fun applyBackground() {
+        val view = findViewById<ImageView>(R.id.background)
+        val file = ClockDesign.backgroundFile(this)
+        val bmp = if (file.exists()) runCatching { BitmapFactory.decodeFile(file.path) }.getOrNull() else null
+        if (bmp == null) {
+            view.visibility = View.GONE
+            return
+        }
+        view.setImageBitmap(bmp)
+        view.alpha = prefs.bgBrightness.coerceIn(0, 100) / 100f
+        view.visibility = View.VISIBLE
+    }
+
+    // ---------------- Dunkel-Modus ----------------
+
+    private fun startLightSensor() {
+        if (!prefs.dimInDark && prefs.darkOffMinutes == 0) return
+        val sm = getSystemService(SensorManager::class.java)
+        val light = sm?.getDefaultSensor(Sensor.TYPE_LIGHT) ?: return
+        sensorManager = sm
+        sm.registerListener(lightListener, light, SensorManager.SENSOR_DELAY_NORMAL)
+    }
+
+    private fun setDark(dark: Boolean) {
+        if (dark == isDark) return
+        isDark = dark
+        applyBrightness()
+        handler.removeCallbacks(darkOffTask)
+        if (dark && prefs.darkOffMinutes > 0) {
+            handler.postDelayed(darkOffTask, prefs.darkOffMinutes * 60_000L)
+        } else {
+            // Wieder hell: Anzeige zurückholen
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            content.animate().alpha(1f).setDuration(500).start()
+        }
+    }
+
+    private fun applyBrightness() {
+        window.attributes = window.attributes.apply {
+            screenBrightness = if (isDark && prefs.dimInDark) 0.01f
+            else prefs.brightness.coerceIn(1, 100) / 100f
+        }
+        // Im Dunkeln auch den Inhalt etwas zurücknehmen
+        content.alpha = if (isDark && prefs.dimInDark) 0.6f else 1f
+        findViewById<View>(R.id.background).alpha =
+            prefs.bgBrightness.coerceIn(0, 100) / 100f * (if (isDark && prefs.dimInDark) 0.5f else 1f)
     }
 
     private fun hideSystemBars() {
@@ -388,5 +584,9 @@ class AodActivity : Activity() {
     companion object {
         @Volatile var current: AodActivity? = null
         @Volatile var lastVisibleAt: Long = 0
+
+        /** Unter diesem Lichtwert (Lux) gilt es als dunkel, darüber wieder als hell. */
+        private const val DARK_LUX_ON = 3f
+        private const val DARK_LUX_OFF = 10f
     }
 }

@@ -8,6 +8,9 @@ Always-On-Anzeige mit Uhr, Datum, Akkustand und Benachrichtigungssymbolen zeigt.
 - Uhr, Datum, Akku (⚡ beim Laden), Symbole der Apps mit Benachrichtigungen
 - Antippen (einstellbar: einmal oder doppelt) → Entsperren · Power-Taste → Bildschirm wirklich aus
 - Widgets: nächster Wecker, nächster Termin, Musiksteuerung und ein beliebiges Android-Widget (z. B. Wetter)
+- Uhr-Designs: digital, große Ziffern oder analog – mit 7 Schriften und 8 Farben
+- Eigenes Hintergrundbild (abgedunkelt, Helligkeit einstellbar)
+- Akku sparen im Dunkeln: automatisch dunkler und nach einstellbarer Zeit ganz aus
 - Einbrennschutz: Inhalt verschiebt sich jede Minute
 - Näherungssensor: Display geht in der Tasche aus
 - Optionen: nur beim Laden, Helligkeit, automatisch ausschalten, Mindest-Akkustand

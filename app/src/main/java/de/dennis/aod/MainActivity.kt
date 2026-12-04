@@ -2,6 +2,9 @@ package de.dennis.aod
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlarmManager
+import android.graphics.Bitmap
+import android.graphics.ImageDecoder
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProviderInfo
 import android.content.ComponentName
@@ -12,9 +15,12 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.View
 import android.widget.Button
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.NotificationManagerCompat
@@ -31,6 +37,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnWidget: Button
     private lateinit var switchCalendar: MaterialSwitch
     private var pendingWidgetId = -1
+    private lateinit var btnBackground: Button
+
+    /** Fotoauswahl von Android (keine Speicher-Berechtigung nötig). */
+    private val pickImage = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) saveBackground(uri)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -69,8 +81,8 @@ class MainActivity : AppCompatActivity() {
         bindSwitch(R.id.switchSingleTap, prefs.singleTapToExit) { prefs.singleTapToExit = it }
 
         // Widgets
-        bindSwitch(R.id.switchAlarm, prefs.showAlarm) { prefs.showAlarm = it }
-        bindSwitch(R.id.switchMedia, prefs.showMedia) { prefs.showMedia = it }
+        bindSwitch(R.id.switchAlarm, prefs.showAlarm) { prefs.showAlarm = it; updateWidgetButton() }
+        bindSwitch(R.id.switchMedia, prefs.showMedia) { prefs.showMedia = it; updateWidgetButton() }
         switchCalendar = findViewById(R.id.switchCalendar)
         bindSwitch(R.id.switchCalendar, prefs.showCalendar) { on ->
             prefs.showCalendar = on
@@ -86,6 +98,41 @@ class MainActivity : AppCompatActivity() {
             } else {
                 pickWidget()
             }
+        }
+
+        // Uhr-Design
+        setupChoice(R.id.btnClockStyle, R.string.clock_style,
+            ClockDesign.STYLES.map { getString(it) }, { prefs.clockStyle }, { prefs.clockStyle = it })
+        setupChoice(R.id.btnClockFont, R.string.clock_font,
+            ClockDesign.FONTS.map { getString(it.label) }, { prefs.clockFont }, { prefs.clockFont = it })
+        setupChoice(R.id.btnClockColor, R.string.clock_color,
+            ClockDesign.COLORS.map { getString(it.label) }, { prefs.clockColor }, { prefs.clockColor = it })
+
+        // Hintergrundbild
+        btnBackground = findViewById(R.id.btnBackground)
+        btnBackground.setOnClickListener {
+            val file = ClockDesign.backgroundFile(this)
+            if (file.exists()) {
+                file.delete()
+                updateBackgroundButton()
+            } else {
+                pickImage.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            }
+        }
+        updateBackgroundButton()
+        val labelBg = findViewById<TextView>(R.id.labelBg)
+        bindSlider(R.id.sliderBg, prefs.bgBrightness) {
+            prefs.bgBrightness = it
+            labelBg.text = getString(R.string.bg_brightness, it)
+        }
+
+        // Akku sparen im Dunkeln
+        bindSwitch(R.id.switchDimDark, prefs.dimInDark) { prefs.dimInDark = it }
+        val labelDarkOff = findViewById<TextView>(R.id.labelDarkOff)
+        bindSlider(R.id.sliderDarkOff, prefs.darkOffMinutes) {
+            prefs.darkOffMinutes = it
+            labelDarkOff.text = if (it == 0) getString(R.string.dark_off_never)
+            else getString(R.string.dark_off_minutes, it)
         }
 
         val labelBrightness = findViewById<TextView>(R.id.labelBrightness)
@@ -156,9 +203,29 @@ class MainActivity : AppCompatActivity() {
     private fun updateWidgetButton() {
         val id = prefs.hostedWidgetId
         val info = if (id != -1) WidgetHost.manager(this).getAppWidgetInfo(id) else null
-        if (id != -1 && info == null) prefs.hostedWidgetId = -1 // App des Widgets wurde deinstalliert
+        val widgetGone = id != -1 && info == null
+        if (widgetGone) prefs.hostedWidgetId = -1 // App des Widgets wurde deinstalliert
         btnWidget.text = if (info != null) getString(R.string.widget_remove, info.loadLabel(packageManager))
         else getString(R.string.widget_add)
+        updateWidgetStatus(widgetGone, info != null)
+    }
+
+    /** Zeigt an, warum ein eingeschaltetes Widget auf dem AOD nicht erscheint. */
+    private fun updateWidgetStatus(widgetGone: Boolean, hasHostedWidget: Boolean) {
+        val lines = ArrayList<String>()
+        val notifOk = NotificationManagerCompat.getEnabledListenerPackages(this).contains(packageName)
+        if (prefs.showMedia && !notifOk) lines += getString(R.string.status_media)
+        if (prefs.showCalendar &&
+            checkSelfPermission(Manifest.permission.READ_CALENDAR) != PackageManager.PERMISSION_GRANTED
+        ) lines += getString(R.string.status_calendar)
+        if (prefs.showAlarm && getSystemService(AlarmManager::class.java).nextAlarmClock == null) {
+            lines += getString(R.string.status_alarm)
+        }
+        if (widgetGone) lines += getString(R.string.status_widget_gone)
+        if (hasHostedWidget) lines += getString(R.string.status_widget_hint)
+        val status = findViewById<TextView>(R.id.widgetStatus)
+        status.text = lines.joinToString("\n")
+        status.visibility = if (lines.isEmpty()) View.GONE else View.VISIBLE
     }
 
     private fun pickWidget() {
@@ -236,6 +303,63 @@ class MainActivity : AppCompatActivity() {
             } else discardPendingWidget()
             REQ_CONFIGURE -> if (resultCode == Activity.RESULT_OK && id != -1) saveWidget(id) else discardPendingWidget()
         }
+    }
+
+    // ---------------- Uhr-Design / Hintergrund ----------------
+
+    /** Knopf, der eine Auswahlliste öffnet und die aktuelle Wahl als Text zeigt. */
+    private fun setupChoice(
+        buttonId: Int, labelRes: Int, options: List<String>,
+        get: () -> Int, set: (Int) -> Unit
+    ) {
+        val button = findViewById<Button>(buttonId)
+        fun refresh() {
+            button.text = getString(labelRes, options.getOrElse(get()) { options[0] })
+        }
+        refresh()
+        button.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle(getString(labelRes, "").trimEnd(' ', ':'))
+                .setSingleChoiceItems(options.toTypedArray(), get().coerceIn(0, options.size - 1)) { d, which ->
+                    set(which)
+                    refresh()
+                    d.dismiss()
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }
+    }
+
+    private fun updateBackgroundButton() {
+        btnBackground.setText(
+            if (ClockDesign.backgroundFile(this).exists()) R.string.bg_remove else R.string.bg_pick
+        )
+    }
+
+    /** Verkleinert das gewählte Foto auf Bildschirmgröße und speichert es in der App. */
+    private fun saveBackground(uri: Uri) {
+        val dm = resources.displayMetrics
+        val screenW = minOf(dm.widthPixels, dm.heightPixels)
+        val screenH = maxOf(dm.widthPixels, dm.heightPixels)
+        Thread {
+            val ok = runCatching {
+                val source = ImageDecoder.createSource(contentResolver, uri)
+                val bmp = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    val w = info.size.width
+                    val h = info.size.height
+                    val scale = maxOf(screenW.toFloat() / w, screenH.toFloat() / h).coerceAtMost(1f)
+                    decoder.setTargetSize((w * scale).toInt().coerceAtLeast(1), (h * scale).toInt().coerceAtLeast(1))
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                }
+                ClockDesign.backgroundFile(this).outputStream().use {
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 90, it)
+                }
+            }.isSuccess
+            runOnUiThread {
+                Toast.makeText(this, if (ok) R.string.bg_saved else R.string.bg_failed, Toast.LENGTH_SHORT).show()
+                updateBackgroundButton()
+            }
+        }.start()
     }
 
     private fun label(res: Int, ok: Boolean) = (if (ok) "✓  " else "✗  ") + getString(res)
